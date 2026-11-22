@@ -1527,6 +1527,7 @@ function vAccount() {
     <div class="card" style="padding:20px;display:grid;gap:14px">
       <div class="r2"><span class="t3">Signed in as</span><b>${esc(SESS.user.email)}</b></div>
       <div class="r2"><span class="t3">Plan</span><b>${esc(plan)}</b></div>
+      ${src === "owner" ? `<a class="btn p" href="/stats" style="justify-self:start">Open analytics</a>` : ""}
       <div class="r2"><span class="t3">Synced</span><span>${PROT.length} list item${PROT.length === 1 ? "" : "s"} · ${Object.values(WATCH).filter(w => w.on).length} watched</span></div>
       ${ME?.status === "past_due" ? `<p class="warn">Your last payment didn't go through. Update your card to keep Pro.</p>` : ""}
       <div class="row" style="gap:10px;flex-wrap:wrap">${ME?.has_billing ? `<button class="btn" type="button" data-billing>Manage billing</button>` : ""}<button class="btn" type="button" data-signout>Sign out</button></div>
@@ -1577,7 +1578,7 @@ const TRK = (() => {
   let t = 0;
   const flush = () => { clearTimeout(t); if (!q.length) return; const body = JSON.stringify({ p: q.splice(0, 20) });
     try { fetch(`${SB}/rest/v1/rpc/pk_track`, { method: "POST", keepalive: true, headers: { apikey: KEY, "Content-Type": "application/json" }, body }).catch(() => {}); } catch {} };
-  const push = e => { if (bot || ownerKey() || location.pathname === "/stats" || (location.hash || "").startsWith("#stats")) return; q.push(Object.assign({ sid, mobile, vid, ret, dev }, e)); clearTimeout(t); t = setTimeout(flush, e.kind === "out" ? 0 : 2500); };
+  const push = e => { if (bot || ownerKey() || (typeof ME !== "undefined" && ME && ME.source === "owner") || location.pathname === "/stats" || (location.hash || "").startsWith("#stats")) return; q.push(Object.assign({ sid, mobile, vid, ret, dev }, e)); clearTimeout(t); t = setTimeout(flush, e.kind === "out" ? 0 : 2500); };
   addEventListener("pagehide", flush); document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flush(); });
   return { push, flush, sid };
 })();
@@ -1636,8 +1637,16 @@ document.addEventListener("input", e => { if (e.target.id === "nq" || e.target.i
 let STATS = null, INBOX = null, STATS_RANGE = store.get("pk_srange", "7d"), STATS_TAB = store.get("pk_stab", "overview"), STATS_METRIC = "visitors", STATS_T = 0;
 const ST_RANGES = [["today", "Today"], ["7d", "7 days"], ["30d", "30 days"], ["90d", "90 days"], ["all", "All time"]];
 const ST_TABS = [["overview", "Overview"], ["audience", "Audience"], ["content", "Content"], ["stores", "Stores"], ["revenue", "Pro & revenue"], ["live", "Live"], ["inbox", "Inbox"]];
+// the owner can open analytics with the owner key on this browser, or just by being signed in to the owner account
+const isOwnerUser = () => !!(typeof ME !== "undefined" && ME && ME.source === "owner" && typeof SESS !== "undefined" && SESS);
+const canStats = () => !!(ownerKey() || isOwnerUser());
+async function ownerRpc(fn, args) {
+  const h = { apikey: KEY, "Content-Type": "application/json" }; if (SESS?.access_token) h.Authorization = "Bearer " + SESS.access_token;
+  const r = await fetch(`${SB}/rest/v1/rpc/${fn}`, { method: "POST", headers: h, body: JSON.stringify(args) });
+  if (!r.ok) throw new Error(r.status); return r.json();
+}
 async function loadStats(quiet) {
-  try { const [st, ib] = await Promise.all([rpc("pk_stats2", { p_key: ownerKey(), p_range: STATS_RANGE }), rpc("pk_owner_inbox", { p_key: ownerKey() }).catch(() => null)]); STATS = st; INBOX = ib; } catch { if (!quiet) STATS = { error: true }; }
+  try { const k = ownerKey() || ""; const [st, ib] = await Promise.all([ownerRpc("pk_stats2", { p_key: k, p_range: STATS_RANGE }), ownerRpc("pk_owner_inbox", { p_key: k }).catch(() => null)]); STATS = st; INBOX = ib; } catch { if (!quiet) STATS = { error: true }; }
   if ((HASH() || "") === "#stats") { const y = scrollY; route(true); if (quiet) scrollTo(0, y); }
 }
 // refresh every minute while the report is open and visible
@@ -1657,9 +1666,10 @@ const nf = x => (+x || 0).toLocaleString(), pct = (a, b) => b ? Math.round(100 *
 const dur = s => { s = Math.round(+s || 0); return s < 60 ? s + "s" : Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s"; };
 
 function vStats() {
-  if (!ownerKey()) return `<div class="wrap"><div class="card empty" style="margin-top:30px"><b>Owner only</b><p>Sign in with the owner key on the Vendors page first.</p><a class="btn" href="#vendors">Vendors</a></div></div>`;
+  if (!canStats() && !SESS && ME?.source === "owner") { setTimeout(() => { if (!canStats() && (HASH() || "") === "#stats") route(true); }, 2500); return `<div class="wrap an"><p class="hint" style="margin-top:40px">Signing you in…</p></div>`; }
+  if (!canStats()) return `<div class="wrap"><div class="card empty" style="margin-top:30px"><b>Owner only</b><p>${SESS ? "This account doesn't have access to analytics." : "Sign in with the owner account to see analytics."}</p><a class="btn" href="#account">${SESS ? "Your account" : "Sign in"}</a></div></div>`;
   if (!STATS) { loadStats(); return `<div class="wrap an"><p class="hint" style="margin-top:40px">Loading analytics…</p></div>`; }
-  if (STATS.error) return `<div class="wrap"><div class="card empty" style="margin-top:30px"><b>Couldn't load analytics</b><p>Check the owner key, then reload.</p></div></div>`;
+  if (STATS.error) return `<div class="wrap"><div class="card empty" style="margin-top:30px"><b>Couldn't load analytics</b><p>Sign out and back in, then reload. If you use the owner key, check it on the Vendors page.</p></div></div>`;
   const S = STATS, live = S.live?.now || 0;
   const since = new Date(S.since), startNote = S.start && Math.abs(new Date(S.start) - since) < 6e4 ? `Since launch, ${since.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${since.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : `${since.toLocaleDateString("en-US", { month: "short", day: "numeric" })} to now`;
   const body = { overview: anOverview, audience: anAudience, content: anContent, stores: anStores, revenue: anRevenue, live: anLive, inbox: anInbox }[STATS_TAB] || anOverview;
