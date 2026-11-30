@@ -3,7 +3,9 @@
 //   /                      home       /peptides            all peptides      /peptides/:slug    one peptide
 //   /vendors               all stores /vendors/:id         one store
 //   /influencers           creators   /influencers/:slug   one creator's stores vs the market
-import { loadCatalog, slugOf, short, sizeTxt, money, esc, catOf, CATS, SITE } from "./_lib.js";
+//   /best/:slug            where to buy one peptide        /peptides/:slug/:size  one vial size
+//   /price-changes         what moved this week            /for-stores            badge + why stores are listed
+import { loadCatalog, slugOf, short, sizeTxt, money, esc, catOf, CATS, SITE, SB, KEY } from "./_lib.js";
 export const config = { runtime: "edge" };
 
 const med = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : NaN; };
@@ -13,8 +15,13 @@ const pct = (a, b) => Math.round((1 - a / b) * 100);
 
 export default async function handler(req) {
   const u = new URL(req.url), t = u.searchParams.get("t") || "home", s = (u.searchParams.get("s") || "").toLowerCase();
-  const [shell, C] = await Promise.all([fetch(new URL("/shell.html", u.origin)).then(r => r.text()), loadCatalog()]);
-  const page = build(t, s, C);
+  const z = (u.searchParams.get("z") || "").toLowerCase();
+  const [shell, C, moves] = await Promise.all([
+    fetch(new URL("/shell.html", u.origin)).then(r => r.text()),
+    loadCatalog(),
+    t === "moves" ? fetch(`${SB}/rest/v1/rpc/market_price_moves_json`, { method: "POST", headers: { apikey: KEY, "Content-Type": "application/json" }, body: "{}" }).then(r => r.ok ? r.json() : null).catch(() => null) : null,
+  ]);
+  const page = build(t, s, { ...C, moves }, z);
   // /vendors/:id/reviews: the same store page, titled and described for sharing its reviews
   if (page && t === "v" && u.searchParams.get("r") === "1") Object.assign(page, { path: page.path + "/reviews", title: `${page.vname} reviews from verified buyers | PepSeekr`, desc: `Read verified buyer reviews of ${page.vname}, or leave your own. Every review on PepSeekr is checked against a receipt. No store can pay for rank.` });
   if (!page) return html(inject(shell, { title: "Page not found | PepSeekr", desc: "This page isn't on PepSeekr.", path: u.pathname, noindex: true, body: `<h1>Page not found</h1><p><a href="/peptides">Browse every peptide</a> or <a href="/vendors">every store</a>.</p>`, route: "home" }), 404);
@@ -117,8 +124,8 @@ const DOCS = {
     </form>`],
 };
 
-function build(t, s, C) {
-  const { V, ROWS, PEPS, INF, at } = C;
+function build(t, s, C, z) {
+  const { V, ROWS, PEPS, INF, at, moves } = C;
   const live = ROWS.filter(r => r.stock);
   const lowFor = p => live.filter(r => r.pep === p).sort((a, b) => a.price / a.sv - b.price / b.sv)[0];
   const sizesOf = p => [...new Set(ROWS.filter(r => r.pep === p).map(r => r.size))].sort((a, b) => num(a) - num(b));
@@ -291,6 +298,133 @@ function build(t, s, C) {
       ${note(at)}`;
     return { path: "/influencers/" + s, route: "v-" + stores[0].id, title: `${I.name} peptides: ${stores.map(v => v.name).join(" & ")} prices compared | PepSeekr`, desc: `${I.name} is linked to ${stores.map(v => v.name).join(" and ")}. See their peptide prices next to the cheapest store for each vial.`, body, ld: [crumbs([["PepSeekr", "/"], ["Creator-linked stores", "/influencers"], [I.name, "/influencers/" + s]])] };
   }
+  // /best/:slug — the "where should I buy X" query, answered as two separate honest questions
+  // (cheapest right now, best independently tested store that carries it) instead of one ranked list.
+  if (t === "best") {
+    const p = PEPS.find(x => slugOf(x) === s); if (!p) return null;
+    const rows = ROWS.filter(r => r.pep === p), stock = rows.filter(r => r.stock);
+    if (!rows.length) return null;
+    const byMg = [...stock].sort((a, b) => a.price / a.sv - b.price / b.sv);
+    const cheap = byMg[0], sizes = sizesOf(p), nV = new Set(rows.map(r => r.v)).size;
+    // "Best tested" has to survive small samples: a store with 4 tests at 83% is weaker evidence than
+    // one with 30 at 80%. Shrink each pass rate toward the market median, the same way store scores do.
+    const allPct = Object.values(V).map(v => v.finnrick_pct).filter(x => x != null).sort((a, b) => a - b);
+    const midPct = allPct.length ? allPct[allPct.length >> 1] : 70;
+    const adj = v => (v.finnrick_pct * (v.finnrick_tests || 0) + midPct * 5) / ((v.finnrick_tests || 0) + 5);
+    const testedAll = [...new Set(stock.map(r => r.v))].map(id => V[id])
+      .filter(v => v.finnrick_pct != null && (v.finnrick_tests || 0) >= 3).sort((a, b) => adj(b) - adj(a));
+    // Within 2 points the two are a coin flip, so name both rather than invent a winner.
+    const tied = testedAll.slice(0, 3).filter(v => adj(testedAll[0]) - adj(v) < 2);
+    const tested = testedAll[0], testedRow = tested ? byMg.find(r => r.v === tested.id) : null;
+    const andList = a => a.length < 2 ? (a[0] || "") : a.slice(0, -1).join(", ") + " and " + a[a.length - 1];
+    const vsMid = v => v.finnrick_pct > midPct + 3 ? `above the ${midPct}% median for stores that publish tests at all` : v.finnrick_pct < midPct - 3 ? `below the ${midPct}% median` : `about level with the ${midPct}% median`;
+    const testedTxt = tied.length > 1
+      ? `${andList(tied.map(v => `${vLink(v)} (${v.finnrick_pct}% across ${v.finnrick_tests} tests)`))} are too close to separate — ${tied.length === 2 ? "both" : "all three"} sit ${vsMid(tied[0])}. A store with only a handful of tests isn't put ahead of one with a longer record at a similar rate.`
+      : testedRow ? `${vLink(tested)} — ${tested.finnrick_pct}% of its samples passed independent testing across ${tested.finnrick_tests} tests (Finnrick), ${vsMid(tested)}. Its ${esc(sizeTxt(testedRow.size))} is ${money(testedRow.price)}.` : "";
+    const withCoa = [...new Set(stock.filter(r => r.coa === true).map(r => r.v))].map(id => V[id]);
+    const nStock = new Set(stock.map(r => r.v)).size;
+    const freeShip = [...new Set(stock.map(r => r.v))].map(id => V[id]).filter(v => v.free_ship_over != null).sort((a, b) => a.free_ship_over - b.free_ship_over)[0];
+    const answers = [
+      cheap ? [`Lowest price per ${cheap.unit || "mg"}`, `${vLink(V[cheap.v])} — ${money(cheap.price)} for ${esc(sizeTxt(cheap.size))}, which is ${money(cheap.price / cheap.sv)} per ${esc(cheap.unit || "mg")}.`] : null,
+      testedTxt ? [`Best independent lab results`, testedTxt] : null,
+      withCoa.length ? [`Publishes a lab report for this compound`, `${withCoa.length} of the ${nStock} stores with it in stock, including ${withCoa.slice(0, 4).map(v => vLink(v)).join(", ")}${withCoa.length > 4 ? ` and ${withCoa.length - 4} more` : ""}. The table below marks every one.`] : null,
+      freeShip ? [`Cheapest to ship`, `${vLink(freeShip)} — free shipping over ${money(freeShip.free_ship_over)}.`] : null,
+    ].filter(Boolean);
+    const faqs = [
+      [`Which store has the cheapest ${p}?`, cheap ? `At the last price check, ${V[cheap.v].name} had the lowest price per ${cheap.unit || "mg"}: ${money(cheap.price)} for ${sizeTxt(cheap.size)}. Prices change every 2 hours and shipping can flip the answer, so check the live table before buying.` : `No store has ${p} in stock right now.`],
+      [`Is the cheapest ${p} the best one to buy?`, `Not necessarily. Price and independent lab testing are different questions, which is why they're answered separately on this page. A store with a 90% lab-test pass rate and a slightly higher price may be the better buy than the cheapest listing from an untested store.`],
+      [`How do I know a ${p} lab report is real?`, `Open it on the store's page and check that it names the lab, that the lot number matches the vial you'd receive, that the test date is recent, and that it's for this exact compound and size. A report with no lot number, or one reused across several products, tells you very little. PepSeekr links the report each store publishes and flags ones that look reused or out of date, but doesn't test products itself.`],
+      [`Does PepSeekr get paid to recommend a store?`, `No. Rankings are never for sale and no store can pay for placement. Some store links earn a commission if you buy, which never changes prices, scores or the order stores appear in, and any store that pays us is marked on its page.`],
+    ];
+    const body = `<nav class="seo-crumbs"><a href="/">PepSeekr</a> › <a href="/peptides">Peptides</a> › <a href="/peptides/${s}">${esc(p)}</a> › Where to buy</nav>
+      <h2>Where to buy ${esc(p)}: ${nV} store${nV === 1 ? "" : "s"} compared</h2>
+      <p>"Best" depends on what you're optimising for, so here are the honest answers to each question separately, from the last price check. ${stock.length} in-stock listing${stock.length === 1 ? "" : "s"} across ${sizes.length} size${sizes.length === 1 ? "" : "s"}.</p>
+      <dl class="seo-answers">${answers.map(([q, a]) => `<dt>${esc(q)}</dt><dd>${a}</dd>`).join("")}</dl>
+      ${stock.length ? `<h3>Every in-stock ${esc(p)} listing, cheapest per ${esc(stock[0].unit || "mg")} first</h3>
+      <table class="seo-t"><thead><tr><th>Store</th><th>Size</th><th>Price</th><th>Per ${esc(stock[0].unit || "mg")}</th><th>Lab report</th></tr></thead><tbody>${byMg.slice(0, 40).map(r => `<tr><td>${vLink(V[r.v])}</td><td>${esc(sizeTxt(r.size))}</td><td>${money(r.price)}</td><td>${money(r.price / r.sv)}</td><td>${r.coa === true ? "Published" : r.coa === false ? "None found" : "Not checked"}</td></tr>`).join("")}</tbody></table>` : `<p>No store has ${esc(p)} in stock right now. <a href="/peptides/${s}">See the full price history and set an alert</a>.</p>`}
+      ${howTo(p)}
+      ${faqHtml(faqs)}
+      <p><a href="/peptides/${s}">All ${esc(p)} prices by size</a> · <a href="/method">How store scores work</a></p>
+      ${note(at)}`;
+    return { path: "/best/" + s, route: "p-" + s, title: `Where to buy ${p}: ${nV} stores compared by price and lab testing | PepSeekr`,
+      desc: `Where to buy ${p}${cheap ? `: lowest price per ${cheap.unit || "mg"} is ${money(cheap.price)} for ${sizeTxt(cheap.size)} at ${V[cheap.v].name}` : ""}. Cheapest and best-tested answered separately, across ${nV} stores. No paid placement.`,
+      body, ld: [crumbs([["PepSeekr", "/"], ["Peptides", "/peptides"], [p, "/peptides/" + s], ["Where to buy", "/best/" + s]]),
+        { "@context": "https://schema.org", "@type": "FAQPage", mainEntity: faqs.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })) }] };
+  }
+
+  // /peptides/:slug/:size — the "<peptide> <size> price" query
+  if (t === "psize") {
+    const p = PEPS.find(x => slugOf(x) === s); if (!p) return null;
+    const sizes = sizesOf(p), size = sizes.find(x => slugOf(sizeTxt(x)) === z || slugOf(x) === z);
+    if (!size) return null;
+    const l = ROWS.filter(r => r.pep === p && r.size === size).sort((a, b) => (b.stock - a.stock) || a.price - b.price);
+    const inStock = l.filter(r => r.stock), m = med(l.map(r => r.price)), b0 = inStock[0];
+    const label = `${p} ${sizeTxt(size)}`;
+    const body = `<nav class="seo-crumbs"><a href="/">PepSeekr</a> › <a href="/peptides">Peptides</a> › <a href="/peptides/${s}">${esc(p)}</a> › ${esc(sizeTxt(size))}</nav>
+      <h2>${esc(label)} price: ${l.length} store${l.length === 1 ? "" : "s"} compared</h2>
+      <p>${b0 ? `The lowest in-stock price for ${esc(label)} is ${money(b0.price)} at ${vLink(V[b0.v])}, which works out to ${money(b0.price / b0.sv)} per ${esc(b0.unit || "mg")}${m > b0.price ? `, ${pct(b0.price, m)}% below the ${money(m)} middle price` : ""}.` : `No store has ${esc(label)} in stock right now.`} Prices are read from each store's own site every 2 hours.</p>
+      <table class="seo-t"><thead><tr><th>Store</th><th>Price</th><th>Per ${esc((l[0] || {}).unit || "mg")}</th><th>vs middle</th><th>Lab report</th><th>Stock</th></tr></thead><tbody>${l.slice(0, 40).map(r => `<tr><td>${vLink(V[r.v])}</td><td>${money(r.price)}</td><td>${money(r.price / r.sv)}</td><td>${m && r.price !== m ? (r.price < m ? "−" : "+") + Math.abs(pct(r.price, m)) + "%" : "—"}</td><td>${r.coa === true ? "Published" : r.coa === false ? "None found" : "Not checked"}</td><td>${r.stock ? "In stock" : "Sold out"}</td></tr>`).join("")}</tbody></table>
+      ${sizes.length > 1 ? `<h3>Other ${esc(p)} sizes</h3><ul class="seo-cols">${sizes.filter(x => x !== size).map(x => `<li><a href="/peptides/${s}/${slugOf(sizeTxt(x))}">${esc(p)} ${esc(sizeTxt(x))}</a></li>`).join("")}</ul>` : ""}
+      <p><a href="/best/${s}">Where to buy ${esc(p)}</a> · <a href="/peptides/${s}">All ${esc(p)} sizes</a></p>
+      ${note(at)}`;
+    return { path: `/peptides/${s}/${slugOf(sizeTxt(size))}`, route: "p-" + s, title: `${label} price: from ${b0 ? money(b0.price) : "—"} across ${l.length} stores | PepSeekr`,
+      desc: `${label} prices compared across ${l.length} stores${b0 ? `, from ${money(b0.price)} (${money(b0.price / b0.sv)} per ${b0.unit || "mg"}) at ${V[b0.v].name}` : ""}. Stock, lab reports and shipping, checked every 2 hours.`,
+      body, ld: [crumbs([["PepSeekr", "/"], ["Peptides", "/peptides"], [p, "/peptides/" + s], [sizeTxt(size), `/peptides/${s}/${slugOf(sizeTxt(size))}`]])] };
+  }
+
+  // /price-changes — what moved in the last 7 days, from our own price history
+  if (t === "moves") {
+    const M = moves || {}, list = M.moves || [];
+    const down = list.filter(x => x.pct < 0), up = list.filter(x => x.pct > 0);
+    const row = x => `<tr><td>${pLink(x.peptide)} ${esc(sizeTxt(x.size_label))}</td><td>${money(x.then_med)}</td><td>${money(x.now_med)}</td><td>${x.pct > 0 ? "+" : ""}${x.pct}%</td><td>${money(x.now_low)}</td><td>${x.stores}</td></tr>`;
+    const tbl = (l, cap) => l.length ? `<h3>${esc(cap)}</h3><table class="seo-t"><thead><tr><th>Vial</th><th>Was (middle)</th><th>Now (middle)</th><th>Change</th><th>Lowest now</th><th>Stores</th></tr></thead><tbody>${l.slice(0, 40).map(row).join("")}</tbody></table>` : "";
+    const body = `<nav class="seo-crumbs"><a href="/">PepSeekr</a> › Price changes</nav>
+      <h2>Peptide price changes: ${list.length} vials moved this week</h2>
+      <p>${M.from ? `Comparing the middle price across stores on ${esc(M.from)} with ${esc(M.to)}` : "Comparing this week's prices with last week's"}, across ${M.tracked || 0} vials carried by 3 or more stores. The middle price is the median of every store's price for that exact vial, so one store's sale doesn't move it on its own. Changes under 3% are left out.</p>
+      ${tbl(down, `Cheaper than last week (${down.length})`)}
+      ${tbl(up, `More expensive than last week (${up.length})`)}
+      ${!list.length ? "<p>No vial moved more than 3% this week.</p>" : ""}
+      <p>Want to hear about a specific vial? <a href="/peptides">Pick a peptide</a> and set a price alert for the drop you care about.</p>
+      <p><a href="/sales">Today's sales</a> · <a href="/method">How PepSeekr works</a></p>
+      ${note(at)}`;
+    return { path: "/price-changes", route: "home", title: `Peptide price changes this week: ${down.length} down, ${up.length} up | PepSeekr`,
+      desc: `Which research peptide vials got cheaper and which got more expensive over the last 7 days, measured by the middle price across every store. Updated daily.`,
+      body, ld: [crumbs([["PepSeekr", "/"], ["Price changes", "/price-changes"]])] };
+  }
+
+  // /for-stores — why a store is listed, what it gets, and the badge it can put on its own site
+  if (t === "forstores") {
+    const vs = Object.values(V).filter(v => ROWS.some(r => r.v === v.id)).sort((a, b) => a.name.localeCompare(b.name));
+    const ex = vs[0] || { id: "your-store", name: "Your Store" };
+    const snippet = id => `&lt;a href="https://pepseekr.com/vendors/${esc(id)}" target="_blank" rel="noopener"&gt;\n  &lt;img src="https://pepseekr.com/badge/${esc(id)}.svg" alt="Compare our prices on PepSeekr" width="200" height="54"&gt;\n&lt;/a&gt;`;
+    const faqs = [
+      ["Does linking to PepSeekr raise our score?", "No. The badge has no effect on your score, your rank or the order stores appear in. There is no way to pay for those, and adding a link isn't a back door to one. The badge is there because shoppers who can check your prices against the market tend to trust them."],
+      ["How do we get our prices updated more often?", "They already update every 2 hours. If your prices look stale, our checker is probably being blocked by your firewall. Allow the user agent PepSeekrBot and it resolves itself."],
+      ["Can we be removed?", "Yes. Tell us and we'll remove the listing within 2 business days, confirmed by email from your store's domain."],
+      ["What do we actually get?", "Clicks from shoppers who've already compared and chosen you. Every outbound link is tagged utm_source=pepseekr, so you can count them in your own analytics rather than taking our word for it."],
+    ];
+    const body = `<nav class="seo-crumbs"><a href="/">PepSeekr</a> › For stores</nav>
+      <h2>For stores</h2>
+      <p>PepSeekr compares research peptide prices across ${vs.length} stores. We don't sell anything, we don't take payment for placement, and every listing links straight to the store's own site. If you run one of the stores listed here, this page covers what that means and what you can do with it.</p>
+      <h3>Why your store is listed</h3>
+      <p>Shoppers compare price per mg, lab reports, shipping and independent test results, then click through to buy. Listings are free and always have been. <a href="/method#stores">How stores are chosen</a> and <a href="/method#scores">how scores are worked out</a> are both public, down to the points.</p>
+      <h3>Put the badge on your site</h3>
+      <p>The badge links to your store's page on PepSeekr, where your prices sit next to everyone else's. Stores that show their prices are comparable tend to get the benefit of the doubt on price. Swap <code>${esc(ex.id)}</code> for your own store's ID, which is the last part of your PepSeekr address.</p>
+      <div class="seo-badge"><img src="/badge/${esc(ex.id)}.svg" alt="Compare our prices on PepSeekr" width="200" height="54" loading="lazy"></div>
+      <pre class="seo-code"><code>${snippet(ex.id)}</code></pre>
+      <h3>Your store's page</h3>
+      <ul class="seo-cols">${vs.map(v => `<li>${vLink(v)} <span>/badge/${esc(v.id)}.svg</span></li>`).join("")}</ul>
+      <h3>Raising your score</h3>
+      <p>Every point comes from something you control: independent lab testing and publishing the results, a current batch-matched lab report on each product page, prices competitive with the same vial elsewhere, and free shipping at an order size people reach. Paying us isn't on the list, because there's no way to.</p>
+      ${faqHtml(faqs)}
+      <p><a href="/contact?topic=store-owner">Contact us about your listing</a> · <a href="/bot">About PepSeekrBot</a> · <a href="/method">How PepSeekr works</a></p>
+      ${note(at)}`;
+    return { path: "/for-stores", route: "doc", title: "For stores: your listing, the badge, and how scores work | PepSeekr",
+      desc: `How PepSeekr lists research peptide stores, what a listing is worth, and the badge you can add to your own site. Listings are free and rankings are never for sale.`,
+      body, ld: [crumbs([["PepSeekr", "/"], ["For stores", "/for-stores"]]),
+        { "@context": "https://schema.org", "@type": "FAQPage", mainEntity: faqs.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })) }] };
+  }
+
   // /compare/a-vs-b: two stores side by side (list prices; the app adds deal math, scores and the protocol)
   if (t === "cmp") {
     const [a, b] = s.split("-vs-"), A = V[a], B = V[b];

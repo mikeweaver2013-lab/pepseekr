@@ -139,8 +139,28 @@
       "destination": "/api/seo?t=peps"
     },
     {
+      "source": "/peptides/:slug/:size",
+      "destination": "/api/seo?t=psize&s=:slug&z=:size"
+    },
+    {
       "source": "/peptides/:slug",
       "destination": "/api/seo?t=p&s=:slug"
+    },
+    {
+      "source": "/best/:slug",
+      "destination": "/api/seo?t=best&s=:slug"
+    },
+    {
+      "source": "/price-changes",
+      "destination": "/api/seo?t=moves"
+    },
+    {
+      "source": "/for-stores",
+      "destination": "/api/seo?t=forstores"
+    },
+    {
+      "source": "/badge/:id.svg",
+      "destination": "/api/badge?v=:id"
     },
     {
       "source": "/vendors",

@@ -1161,3 +1161,11 @@ tr.focus td{background:var(--brand-a10)}tr.focus td:first-child{box-shadow:inset
   .angrid{grid-template-columns:minmax(0,1fr)}.anc{padding:16px}.anchart svg{height:190px}.anh h1{font-size:24px}.anr{width:100%}.an .seg{overflow-x:auto;max-width:100%}
   .ant td:first-child{max-width:160px}.anbar{width:54px}}
 .anv{display:inline-flex;align-items:center;justify-content:flex-end;white-space:nowrap}
+
+/* marketing pages: /best/:slug answers, /for-stores badge + embed code */
+.seo-answers{display:grid;gap:10px;max-width:760px;margin:16px 0 4px}
+.seo-answers dt{font-weight:600;color:var(--text);font-size:13.5px}
+.seo-answers dd{margin:2px 0 0;color:var(--text-2);line-height:1.5}
+.seo-badge{margin:14px 0;padding:18px;border:1px solid var(--border);border-radius:12px;background:var(--surface);display:flex;justify-content:center}
+.seo-code{margin:0 0 18px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2,var(--surface));overflow-x:auto}
+.seo-code code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.6;color:var(--text-2);white-space:pre}
