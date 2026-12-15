@@ -79,6 +79,32 @@ const catN = c => (CATS.find(x => x[0] === c) || [])[1] || (c === "Blends" ? 7 :
 const TILES = CATS.slice(0, 6);
 const capVar = p => `var(--cat-${catN(catOf(p))})`;
 const short = p => p.replace(/ \(no DAC\)/, " no DAC").replace(/ \(.*\)/, "").replace("BPC-157 + TB-500", "BPC + TB").replace("CJC-1295 + Ipamorelin", "CJC + Ipa").replace("Retatrutide + Cagrilintide", "Reta + Cagri");
+
+/* ---------- search relevance ----------
+   Searching "TB-500" has to put TB-500 itself first, not the eleven blends whose names contain it.
+   Plain substring matching sorted A–Z buried the compound below "Aegis - BPC-157 + TB-500 + KPV".
+   Lower score = better. null = no match. Punctuation is folded, so "tb500" finds "TB-500" too. */
+const sNorm = s => String(s ?? "").toLowerCase().replace(/[^a-z0-9+]+/g, "");
+function relScore(name, q) {
+  if (!q) return 9;
+  const n = sNorm(name), k = sNorm(q);
+  if (!k || !n.includes(k)) return null;
+  if (n === k) return 0;                                  // exact
+  const words = String(name).toLowerCase().split(/[^a-z0-9+]+/).filter(Boolean), kw = String(q).toLowerCase().trim();
+  if (n.startsWith(k)) return 1;                          // "tb-500 + bpc-157" when searching tb-500
+  if (words.includes(kw)) return 2;                       // whole word somewhere in the name
+  return 3;                                               // substring anywhere
+}
+// Rank matches: relevance first, then the shorter (less padded) name, then how many stores carry it.
+function rankPeps(list, q, countOf) {
+  return list.filter(Boolean).map(p => ({ p, s: relScore(p, q) ?? relScore(short(p), q) }))
+    .filter(x => x.s !== null && x.s !== undefined)
+    // Inside a tier, how many stores carry it beats how short the name is: searching "reta" should
+    // reach Retatrutide (23 stores), not a one-store listing literally named "Reta".
+    .sort((a, b) => a.s - b.s || (countOf ? countOf(b.p) - countOf(a.p) : 0) ||
+      sNorm(a.p).length - sNorm(b.p).length || a.p.localeCompare(b.p))
+    .map(x => x.p);
+}
 const PRIOR = { strong: 4.5, good: 4.2, mixed: 3.2, unrated: 3.8 };
 const TAGS_POS = ["Fast shipping", "Well packaged", "Matches lab report", "Helpful support", "Would buy again"];
 const TAGS_NEG = ["Slow shipping", "Order problem", "Hard to reach"];
@@ -439,12 +465,18 @@ function pcard(p, list) {
 }
 function catalogGrid(limit) {
   const q = S.q.trim().toLowerCase();
-  let rows = vis().filter(r => (S.cat === "All" || (S.cat === "Watching" ? watchingPep(r.pep) || inProt(r.pep) : catOf(r.pep) === S.cat)) && (!q || r.pep.toLowerCase().includes(q) || V[r.v].name.toLowerCase().includes(q)));
+  let rows = vis().filter(r => (S.cat === "All" || (S.cat === "Watching" ? watchingPep(r.pep) || inProt(r.pep) : catOf(r.pep) === S.cat)) && (!q || relScore(r.pep, q) !== null || relScore(V[r.v].name, q) !== null));
   const g = groupBy(rows); let peps = Object.keys(g);
   const flat = p => Object.values(g[p]).flat();
   if (S.sort === "ppu") peps.sort((a, b) => { const x = bestOf(flat(a)), y = bestOf(flat(b)); return (x ? x.vsMed : 9) - (y ? y.vsMed : 9) || a.localeCompare(b); });
   else if (S.sort === "score") peps.sort((a, b) => Math.max(...flat(b).map(r => V[r.v].score)) - Math.max(...flat(a).map(r => V[r.v].score)));
   else if (S.sort === "rating") peps.sort((a, b) => Math.max(...flat(b).map(r => V[r.v].rating)) - Math.max(...flat(a).map(r => V[r.v].rating)));
+  // With a search term, relevance beats A–Z: the thing you typed goes first, its blends after.
+  // Peptides that only matched through a store's name keep their place at the end.
+  else if (q) {
+    const hit = rankPeps(peps, q, p => new Set(flat(p).map(r => r.v)).size), seen = new Set(hit);
+    peps = hit.concat(peps.filter(p => !seen.has(p)).sort((a, b) => a.localeCompare(b)));
+  }
   else peps.sort((a, b) => a.localeCompare(b));
   return { html: peps.slice(0, limit || 9999).map(p => pcard(p, flat(p))).join("") + (limit && peps.length > limit ? `<a class="btn lg" href="#search" style="grid-column:1/-1">See all ${peps.length} peptides</a>` : "") || (vMatch() ? `<p class="hint" style="grid-column:1/-1">No peptides match. Tap a store above to see its prices.</p>` : "") || `<div class="card empty" style="grid-column:1/-1"><span class="ei">${I.search}</span><b>Nothing matches that</b><p>Check the spelling, or loosen the filters.</p><button class="btn" type="button" data-clearf>Clear filters</button></div>`, n: peps.length, offers: rows.length };
 }
@@ -2132,7 +2164,10 @@ let sIdx = -1;
 function suggest(q) {
   const el = $("#sugg"); if (!el) return; q = q.trim().toLowerCase();
   if (!q) { el.classList.remove("open"); return; }
-  const ps = PEPS.filter(p => p.toLowerCase().includes(q) || short(p).toLowerCase().includes(q)).slice(0, 6), vs = Object.values(V).filter(v => v.name.toLowerCase().includes(q) || tieHit(v, q)).slice(0, 4);
+  const nStores = p => new Set(live().filter(r => r.pep === p).map(r => r.v)).size;
+  const ps = rankPeps(PEPS, q, nStores).slice(0, 6);
+  const vs = Object.values(V).filter(v => relScore(v.name, q) !== null || tieHit(v, q))
+    .sort((a, b) => (relScore(a.name, q) ?? 8) - (relScore(b.name, q) ?? 8) || a.name.localeCompare(b.name)).slice(0, 4);
   el.innerHTML = ps.map(p => { const b = bestOf(live().filter(r => r.pep === p)); return `<a href="#p-${slugOf(p)}" role="option"><span class="vw">${vial(p, b?.size || "", 34)}</span><span>${esc(p)}<span class="hint" style="display:block">${esc(catOf(p))}</span></span><span class="r">${b ? "from " + money2(dealUnit(b)) + (promoOf(V[b.v]) ? " with deal" : "") : ""}</span></a>`; }).join("") + vs.map(v => `<a href="#v-${esc(v.id)}" role="option"><span class="vw">${avatar(v)}</span><span>${esc(v.name)}<span class="hint" style="display:block">${tieHit(v, q) ? `${v.tie_kind === "owner" ? "Owned by" : "Promoted by"} ${esc(tieHit(v, q))}` : `Vendor · score ${v.score}`}</span></span></a>`).join("") || `<p class="hint" style="padding:10px">Nothing matches “${esc(q)}”.</p>`;
   el.classList.add("open"); sIdx = -1; el.parentElement.setAttribute("aria-expanded", "true");
 }
@@ -2374,8 +2409,18 @@ document.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); if (isM()) { focusQ = true; go("#search"); } else $("#nq")?.focus(); return; }
   if (e.key === "Escape") { closeSheet(); closeDD(); $("#sugg")?.classList.remove("open"); return; }
   if (e.target.id === "nq" && ["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
-    const opts = $$("#sugg a"); if (!opts.length) return;
-    if (e.key === "Enter") { e.preventDefault(); go((opts[Math.max(0, sIdx)]).getAttribute("href")); $("#sugg").classList.remove("open"); return; }
+    const opts = $$("#sugg a");
+    // Enter must always go somewhere. With a highlighted or top suggestion, open it; otherwise
+    // fall through to the results page, which used to leave Enter doing nothing at all.
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const pick = sIdx >= 0 ? opts[sIdx] : opts[0];
+      if (pick) go(pick.getAttribute("href"));
+      else { S.q = e.target.value.trim(); go("#search"); }
+      $("#sugg")?.classList.remove("open");
+      return;
+    }
+    if (!opts.length) return;
     e.preventDefault(); sIdx = (sIdx + (e.key === "ArrowDown" ? 1 : -1) + opts.length) % opts.length; opts.forEach((o, i) => o.classList.toggle("on", i === sIdx));
   }
   if (e.key === "Enter" && e.target.id === "mq") e.target.blur();
